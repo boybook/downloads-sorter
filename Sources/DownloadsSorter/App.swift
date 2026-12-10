@@ -42,7 +42,11 @@ struct DownloadsSorterApp: App {
         MenuBarExtra {
             MenuBarContent().environment(model)
         } label: {
-            Image(systemName: model.isRunning ? "arrow.triangle.2.circlepath" : "tray.and.arrow.down.fill")
+            if model.isRunning {
+                Image(systemName: "arrow.triangle.2.circlepath")
+            } else {
+                Image(nsImage: MenuBarIcon.image)
+            }
         }
     }
 }
@@ -50,6 +54,41 @@ struct DownloadsSorterApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 关掉窗口后继续在菜单栏运行，定时整理不中断
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = NotificationCenter.default
+        // 关掉最后一个窗口：从 Dock 中隐藏，只保留菜单栏图标
+        center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            let closing = note.object as? NSWindow
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let others = NSApp.windows.filter { $0 !== closing && Self.isAppWindow($0) && $0.isVisible }
+                    if others.isEmpty { NSApp.setActivationPolicy(.accessory) }
+                }
+            }
+        }
+        // 任一窗口重新出现：回到 Dock
+        center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
+            MainActor.assumeIsolated {
+                if let w = note.object as? NSWindow, Self.isAppWindow(w), NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            }
+        }
+    }
+
+    /// 主窗口、设置窗口等普通窗口（排除菜单栏弹出的面板、菜单等）
+    @MainActor
+    static func isAppWindow(_ w: NSWindow) -> Bool {
+        w.styleMask.contains(.titled) && !(w is NSPanel) && w.level == .normal
+    }
+
+    /// 从菜单栏打开窗口前调用：先回到 Dock，再激活
+    @MainActor
+    static func showInDock() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate()
+    }
 }
 
 enum Page: String, CaseIterable, Identifiable {
@@ -151,7 +190,12 @@ struct ContentView: View {
                 }
             }
             if let open = env["DOWNLOADS_SORTER_OPEN"] {
-                if open == "log" {
+                if open == "close-window" {
+                    // 调试：2 秒后关闭主窗口，检查是否从 Dock 隐藏
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        NSApp.windows.first(where: AppDelegate.isAppWindow)?.performClose(nil)
+                    }
+                } else if open == "log" {
                     model.page = .logs
                 } else if open == "preview" {
                     showPreview = true
@@ -293,7 +337,7 @@ struct MenuBarContent: View {
         ForEach(Page.allCases) { page in
             Button("\(page.title)…") {
                 model.page = page
-                NSApp.activate()
+                AppDelegate.showInDock()
                 openWindow(id: "main")
             }
         }
