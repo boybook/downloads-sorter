@@ -287,4 +287,141 @@ final class SorterCoreTests: XCTestCase {
         XCTAssertTrue([SkippedFile.Reason.folder, .package, .alias, .destinationFolder].allSatisfy(\.isNotAFile))
         XCTAssertFalse(SkippedFile.Reason.inProgress.isNotAFile)
     }
+
+    // MARK: 定时调度与展示
+
+    private func makeCalendar(timeZone id: String = "Asia/Shanghai") -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: id)!
+        return cal
+    }
+
+    private func makeDate(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int, _ s: Int = 0,
+                          calendar: Calendar) -> Date {
+        calendar.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: s))!
+    }
+
+    func testScheduleDefaultAndManualNormalization() {
+        let cal = makeCalendar()
+        let now = makeDate(2026, 12, 14, 7, 38, 31, calendar: cal)
+
+        // 默认下次时间对齐到整分钟且不少于间隔
+        XCTAssertEqual(ScheduleCalculator.defaultNextRun(from: now, intervalMinutes: 5),
+                       makeDate(2026, 12, 14, 7, 44, 0, calendar: cal))
+        XCTAssertEqual(ScheduleCalculator.defaultNextRun(from: makeDate(2026, 12, 14, 7, 38, 0, calendar: cal),
+                                                         intervalMinutes: 5),
+                       makeDate(2026, 12, 14, 7, 43, 0, calendar: cal))
+
+        // 手动选择过去或当前分钟时，钳制到严格晚于当前的下一整分钟
+        let past = makeDate(2026, 12, 14, 7, 30, 0, calendar: cal)
+        let sameMinute = makeDate(2026, 12, 14, 7, 38, 50, calendar: cal)
+        let expectedMin = makeDate(2026, 12, 14, 7, 39, 0, calendar: cal)
+        XCTAssertEqual(ScheduleCalculator.normalizedManualNextRun(past, now: now), expectedMin)
+        XCTAssertEqual(ScheduleCalculator.normalizedManualNextRun(sameMinute, now: now), expectedMin)
+
+        // 手动选择未来时间：归零秒数并保留指定时间点
+        let tonight = makeDate(2026, 12, 14, 23, 0, 42, calendar: cal)
+        XCTAssertEqual(ScheduleCalculator.normalizedManualNextRun(tonight, now: now),
+                       makeDate(2026, 12, 14, 23, 0, 0, calendar: cal))
+    }
+
+    func testScheduleAdvancePreservesPhaseAcrossNormalFireJitterAndSleep() {
+        let cal = makeCalendar()
+        let anchor = makeDate(2026, 12, 14, 10, 5, 0, calendar: cal)
+
+        // 5 分钟周期：准点触发、略早抖动、以及休眠跳过多轮
+        XCTAssertEqual(ScheduleCalculator.advance(from: anchor, now: makeDate(2026, 12, 14, 10, 5, 0, calendar: cal),
+                                                  intervalMinutes: 5, calendar: cal),
+                       makeDate(2026, 12, 14, 10, 10, 0, calendar: cal))
+        XCTAssertEqual(ScheduleCalculator.advance(from: anchor, now: anchor.addingTimeInterval(-0.2),
+                                                  intervalMinutes: 5, calendar: cal),
+                       makeDate(2026, 12, 14, 10, 10, 0, calendar: cal))
+        XCTAssertEqual(ScheduleCalculator.advance(from: anchor, now: makeDate(2026, 12, 14, 10, 23, 10, calendar: cal),
+                                                  intervalMinutes: 5, calendar: cal),
+                       makeDate(2026, 12, 14, 10, 25, 0, calendar: cal))
+
+        // 24 小时周期：保持用户指定的 23:00 锚点
+        let nightly = makeDate(2026, 12, 10, 23, 0, 0, calendar: cal)
+        XCTAssertEqual(ScheduleCalculator.advance(from: nightly, now: makeDate(2026, 12, 14, 9, 0, 0, calendar: cal),
+                                                  intervalMinutes: 1440, calendar: cal),
+                       makeDate(2026, 12, 14, 23, 0, 0, calendar: cal))
+        XCTAssertEqual(ScheduleCalculator.advance(from: nightly, now: makeDate(2026, 12, 14, 23, 0, 1, calendar: cal),
+                                                  intervalMinutes: 1440, calendar: cal),
+                       makeDate(2026, 12, 15, 23, 0, 0, calendar: cal))
+
+        // 24 小时周期跨夏令时：依然保持当地时间 23:00
+        let dstCal = makeCalendar(timeZone: "America/Los_Angeles")
+        let beforeDST = makeDate(2026, 3, 7, 23, 0, 0, calendar: dstCal)
+        let afterDST = ScheduleCalculator.advance(from: beforeDST, now: beforeDST.addingTimeInterval(1),
+                                                  intervalMinutes: 1440, calendar: dstCal)
+        XCTAssertEqual(afterDST, makeDate(2026, 3, 8, 23, 0, 0, calendar: dstCal))
+    }
+
+    func testScheduleReconcileSnoozeAndNextTimeOfDay() {
+        let cal = makeCalendar()
+        let now = makeDate(2026, 12, 14, 10, 12, 20, calendar: cal)
+
+        let fresh = ScheduleCalculator.reconcile(savedNextRun: nil, now: now, intervalMinutes: 5, calendar: cal)
+        XCTAssertFalse(fresh.missedDueRun)
+        XCTAssertEqual(fresh.nextRun, makeDate(2026, 12, 14, 10, 18, 0, calendar: cal))
+
+        let future = makeDate(2026, 12, 14, 23, 0, 0, calendar: cal)
+        let kept = ScheduleCalculator.reconcile(savedNextRun: future, now: now, intervalMinutes: 1440, calendar: cal)
+        XCTAssertFalse(kept.missedDueRun)
+        XCTAssertEqual(kept.nextRun, future)
+
+        let stale = makeDate(2026, 12, 14, 10, 5, 0, calendar: cal)
+        let caughtUp = ScheduleCalculator.reconcile(savedNextRun: stale, now: now, intervalMinutes: 5, calendar: cal)
+        XCTAssertTrue(caughtUp.missedDueRun)
+        XCTAssertEqual(caughtUp.nextRun, makeDate(2026, 12, 14, 10, 15, 0, calendar: cal))
+        XCTAssertGreaterThan(caughtUp.nextRun, now)
+
+        // 延后
+        XCTAssertEqual(ScheduleCalculator.snooze(currentNextRun: future, byMinutes: 60, now: now),
+                       makeDate(2026, 12, 15, 0, 0, 0, calendar: cal))
+        XCTAssertEqual(ScheduleCalculator.snooze(currentNextRun: stale, byMinutes: 15, now: now),
+                       makeDate(2026, 12, 14, 10, 28, 0, calendar: cal))
+
+        // 快捷整点
+        XCTAssertEqual(ScheduleCalculator.nextTimeOfDay(hour: 23, after: now, calendar: cal),
+                       makeDate(2026, 12, 14, 23, 0, 0, calendar: cal))
+        XCTAssertEqual(ScheduleCalculator.nextTimeOfDay(hour: 9, after: now, calendar: cal),
+                       makeDate(2026, 12, 15, 9, 0, 0, calendar: cal))
+    }
+
+    func testScheduleFormatterIncludesDayWhenNotToday() {
+        let cal = makeCalendar()
+        let locale = Locale(identifier: "zh_CN_POSIX")
+        let now = makeDate(2026, 12, 14, 10, 0, 0, calendar: cal)
+
+        let today = makeDate(2026, 12, 14, 23, 5, 0, calendar: cal)
+        let tomorrow = makeDate(2026, 12, 15, 8, 30, 0, calendar: cal)
+        let yesterday = makeDate(2026, 12, 13, 21, 15, 0, calendar: cal)
+        let later = makeDate(2026, 12, 20, 9, 0, 0, calendar: cal)
+        let nextYear = makeDate(2027, 1, 2, 9, 0, 0, calendar: cal)
+
+        XCTAssertEqual(ScheduleFormatter.format(today, relativeTo: now, includeToday: false, calendar: cal, locale: locale), "23:05")
+        XCTAssertEqual(ScheduleFormatter.format(today, relativeTo: now, includeToday: true, calendar: cal, locale: locale), "今天 23:05")
+        XCTAssertEqual(ScheduleFormatter.format(tomorrow, relativeTo: now, calendar: cal, locale: locale), "明天 8:30")
+        XCTAssertEqual(ScheduleFormatter.format(yesterday, relativeTo: now, calendar: cal, locale: locale), "昨天 21:15")
+        XCTAssertEqual(ScheduleFormatter.format(later, relativeTo: now, calendar: cal, locale: locale), "12月20日 9:00")
+        XCTAssertEqual(ScheduleFormatter.format(nextYear, relativeTo: now, calendar: cal, locale: locale), "2027年1月2日 9:00")
+    }
+
+    func testConfigStorePersistsNextRunDateAndLoadsLegacyConfig() throws {
+        let url = root.appendingPathComponent("schedule-config.json")
+        let store = ConfigStore(fileURL: url)
+        var cfg = AppConfig.makeDefault()
+        cfg.settings.autoRunEnabled = true
+        cfg.settings.intervalMinutes = 1440
+        let target = makeDate(2026, 12, 14, 23, 0, 0, calendar: makeCalendar())
+        cfg.settings.nextRunDate = target
+
+        try store.save(cfg)
+        let reloaded = store.load()
+        XCTAssertEqual(reloaded.settings.autoRunEnabled, true)
+        XCTAssertEqual(reloaded.settings.intervalMinutes, 1440)
+        XCTAssertNotNil(reloaded.settings.nextRunDate)
+        XCTAssertEqual(reloaded.settings.nextRunDate!.timeIntervalSince1970, target.timeIntervalSince1970, accuracy: 0.001)
+    }
 }

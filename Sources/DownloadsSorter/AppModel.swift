@@ -7,15 +7,22 @@ import AppKit
 @Observable
 @MainActor
 final class AppModel {
+    struct LastRun: Equatable, Sendable {
+        let date: Date
+        let summary: String
+    }
+
     // MARK: 状态
 
     var config: AppConfig {
         didSet {
             guard config != oldValue else { return }
             saveConfig()
-            if config.settings.autoRunEnabled != oldValue.settings.autoRunEnabled
-                || config.settings.intervalMinutes != oldValue.settings.intervalMinutes {
-                reschedule()
+            guard !isSyncingSchedule else { return }
+            if config.settings.autoRunEnabled != oldValue.settings.autoRunEnabled {
+                handleAutoRunToggled()
+            } else if config.settings.intervalMinutes != oldValue.settings.intervalMinutes {
+                handleIntervalChanged()
             }
         }
     }
@@ -41,15 +48,23 @@ final class AppModel {
     /// 新的在前
     private(set) var logs: [LogEntry] = []
     private(set) var isRunning = false
-    private(set) var lastRun: (date: Date, summary: String)?
+    private(set) var lastRun: LastRun?
     private(set) var nextRunDate: Date?
+    /// 从菜单栏点击“自定义时间…”时，在主窗口弹出调整下次整理时间的界面
+    var presentNextRunEditor = false
     var lastError: String?
     /// 目录状态不会主动通知，切换页面、整理完成等时机手动刷新
     private(set) var fsTick = 0
+    /// 跨天或系统时钟变更时递增，刷新“今天/昨天/明天”等相对时间文案
+    private(set) var displayTick = 0
 
     let configStore: ConfigStore
     let logStore: LogStore
-    private var timer: Timer?
+    private var timer: DispatchSourceTimer?
+    private var scheduleGeneration: UInt64 = 0
+    private var activityToken: NSObjectProtocol?
+    private var isSyncingSchedule = false
+    private var systemObservers: [NSObjectProtocol] = []
 
     var dataDirectory: URL { configStore.fileURL.deletingLastPathComponent() }
 
@@ -65,10 +80,11 @@ final class AppModel {
         config = configStore.load()
         logs = Array(logStore.loadAll().reversed().prefix(5000))
         if let last = logs.first(where: { $0.kind == .runSummary }) {
-            lastRun = (last.date, last.message ?? "")
+            lastRun = LastRun(date: last.date, summary: last.message ?? "")
         }
+        installSystemObservers()
+        reconcileSchedule(allowCatchUp: false)
         saveConfig()
-        reschedule()
     }
 
     // MARK: 派生信息
@@ -110,14 +126,49 @@ final class AppModel {
         minutes < 60 ? "\(minutes) 分钟" : "\(minutes / 60) 小时"
     }
 
+    /// 读取当前时间并订阅 `displayTick`，确保跨天或时钟变更时视图重新格式化“昨天/今天/明天”
+    var displayNow: Date {
+        _ = displayTick
+        return Date()
+    }
+
+    func formattedTime(_ date: Date, includeToday: Bool = false) -> String {
+        ScheduleFormatter.format(date, relativeTo: displayNow, includeToday: includeToday)
+    }
+
     /// 开关的说明：间隔与下次运行时间
     var autoRunDescription: String {
         let every = "每 \(Self.intervalText(config.settings.intervalMinutes))"
         guard autoRunEnabled else { return "定时整理已关闭（开启后\(every)整理一次）" }
         if let next = nextRunDate {
-            return "定时整理已开启：\(every)，下次 \(next.formatted(date: .omitted, time: .shortened))"
+            return "定时整理已开启：\(every)，下次 \(formattedTime(next))"
         }
         return "定时整理已开启：\(every)"
+    }
+
+    /// 手动指定下次定时整理的触发时间（自动归零秒数并确保晚于当前时间）
+    func setNextRunDate(_ date: Date) {
+        let target = ScheduleCalculator.normalizedManualNextRun(date, now: Date())
+        if !config.settings.autoRunEnabled {
+            isSyncingSchedule = true
+            config.settings.autoRunEnabled = true
+            isSyncingSchedule = false
+        }
+        applyScheduledDate(target)
+    }
+
+    /// 把下次整理时间向后延后指定分钟数
+    func snoozeNextRun(byMinutes minutes: Int) {
+        guard config.settings.autoRunEnabled else { return }
+        let target = ScheduleCalculator.snooze(currentNextRun: nextRunDate, byMinutes: minutes, now: Date())
+        applyScheduledDate(target)
+    }
+
+    /// 按当前定时间隔从现在起重新计算下次整理时间
+    func resetNextRunDateToInterval() {
+        guard config.settings.autoRunEnabled else { return }
+        let target = ScheduleCalculator.defaultNextRun(from: Date(), intervalMinutes: config.settings.intervalMinutes)
+        applyScheduledDate(target)
     }
 
     // MARK: 规则管理
@@ -225,14 +276,14 @@ final class AppModel {
         switch outcome {
         case let .success(result):
             lastError = nil
-            lastRun = (Date(), result.summary)
+            lastRun = LastRun(date: Date(), summary: result.summary)
             // 定时整理什么都没做时不写日志，避免每小时一条空记录
             let quiet = trigger == .scheduled && result.movedCount == 0 && result.failedCount == 0
             if !quiet { record(result.entries) }
             applyIconsToCreatedDirectories(result.entries, trigger: trigger)
         case let .failure(error):
             lastError = error.localizedDescription
-            lastRun = (Date(), "失败：\(error.localizedDescription)")
+            lastRun = LastRun(date: Date(), summary: "失败：\(error.localizedDescription)")
             record([LogEntry(kind: .failed, trigger: trigger, message: error.localizedDescription)])
         }
     }
@@ -264,23 +315,148 @@ final class AppModel {
 
     // MARK: 定时
 
-    private func reschedule() {
-        timer?.invalidate()
-        timer = nil
-        nextRunDate = nil
-        guard config.settings.autoRunEnabled else { return }
-        let interval = TimeInterval(max(1, config.settings.intervalMinutes) * 60)
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.nextRunDate = Date().addingTimeInterval(interval)
-                await self.runNow(trigger: .scheduled)
+    private func installSystemObservers() {
+        let wake = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleSystemWake() }
+        }
+        let clock = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleClockDidChange() }
+        }
+        let day = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.displayTick &+= 1 }
+        }
+        systemObservers = [wake, clock, day]
+    }
+
+    private func handleAutoRunToggled() {
+        guard config.settings.autoRunEnabled else {
+            cancelTimer()
+            endActivityIfNeeded()
+            nextRunDate = nil
+            return
+        }
+        let now = Date()
+        if let saved = config.settings.nextRunDate, saved > now {
+            armTimer(for: saved)
+        } else {
+            let target = ScheduleCalculator.defaultNextRun(from: now, intervalMinutes: config.settings.intervalMinutes)
+            applyScheduledDate(target)
+        }
+    }
+
+    private func handleIntervalChanged() {
+        guard config.settings.autoRunEnabled else {
+            isSyncingSchedule = true
+            config.settings.nextRunDate = nil
+            isSyncingSchedule = false
+            return
+        }
+        let target = ScheduleCalculator.defaultNextRun(from: Date(), intervalMinutes: config.settings.intervalMinutes)
+        applyScheduledDate(target)
+    }
+
+    private func handleSystemWake() {
+        displayTick &+= 1
+        reconcileSchedule(allowCatchUp: true)
+    }
+
+    private func handleClockDidChange() {
+        displayTick &+= 1
+        reconcileSchedule(allowCatchUp: false)
+    }
+
+    /// 对账下次触发时间，确保永远严格晚于当前时间；系统唤醒且错过触发点时立即补跑一次。
+    private func reconcileSchedule(allowCatchUp: Bool) {
+        guard config.settings.autoRunEnabled else {
+            cancelTimer()
+            endActivityIfNeeded()
+            nextRunDate = nil
+            return
+        }
+        let now = Date()
+        let result = ScheduleCalculator.reconcile(
+            savedNextRun: config.settings.nextRunDate,
+            now: now,
+            intervalMinutes: config.settings.intervalMinutes
+        )
+        applyScheduledDate(result.nextRun)
+        if allowCatchUp && result.missedDueRun {
+            Task { await self.runNow(trigger: .scheduled) }
+        }
+    }
+
+    private func applyScheduledDate(_ target: Date) {
+        if config.settings.nextRunDate != target {
+            isSyncingSchedule = true
+            config.settings.nextRunDate = target
+            isSyncingSchedule = false
+        }
+        armTimer(for: target)
+    }
+
+    /// 使用单次 wall-clock 定时器 + 禁止 App Nap（允许系统正常休眠），避免休眠或后台节流导致“下次”过期
+    private func armTimer(for target: Date) {
+        cancelTimer()
+        guard config.settings.autoRunEnabled else {
+            endActivityIfNeeded()
+            nextRunDate = nil
+            return
+        }
+        beginActivityIfNeeded()
+        nextRunDate = target
+
+        scheduleGeneration &+= 1
+        let generation = scheduleGeneration
+        let delay = max(0, target.timeIntervalSinceNow)
+
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(500))
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleTimerFired(generation: generation, scheduledFor: target)
             }
         }
-        t.tolerance = min(60, interval * 0.1)
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
-        nextRunDate = t.fireDate
+        source.resume()
+        timer = source
+    }
+
+    private func handleTimerFired(generation: UInt64, scheduledFor target: Date) {
+        guard generation == scheduleGeneration, config.settings.autoRunEnabled else { return }
+        let now = Date()
+        let next = ScheduleCalculator.advance(
+            from: target,
+            now: now,
+            intervalMinutes: config.settings.intervalMinutes
+        )
+        applyScheduledDate(next)
+        displayTick &+= 1
+        Task { await self.runNow(trigger: .scheduled) }
+    }
+
+    private func cancelTimer() {
+        scheduleGeneration &+= 1
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func beginActivityIfNeeded() {
+        guard activityToken == nil else { return }
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "按计划定时整理下载文件夹"
+        )
+    }
+
+    private func endActivityIfNeeded() {
+        guard let token = activityToken else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        activityToken = nil
     }
 
     // MARK: 开机启动

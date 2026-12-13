@@ -99,6 +99,8 @@ public struct SorterSettings: Codable, Equatable, Sendable {
     public var sourcePath: String = "~/Downloads"
     public var autoRunEnabled: Bool = false
     public var intervalMinutes: Int = 60
+    /// 下次定时整理的触发时间（持久化后重启不会丢失手动指定的时间点）
+    public var nextRunDate: Date? = nil
     public var minAgeMinutes: Int = 5
     public var autoCreateMissingDirectories: Bool = false
     /// 创建目标目录时，把规则的图标和颜色应用为 Finder 文件夹图标
@@ -117,6 +119,7 @@ public struct SorterSettings: Codable, Equatable, Sendable {
         sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath) ?? d.sourcePath
         autoRunEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoRunEnabled) ?? d.autoRunEnabled
         intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? d.intervalMinutes
+        nextRunDate = try c.decodeIfPresent(Date.self, forKey: .nextRunDate) ?? d.nextRunDate
         minAgeMinutes = try c.decodeIfPresent(Int.self, forKey: .minAgeMinutes) ?? d.minAgeMinutes
         autoCreateMissingDirectories = try c.decodeIfPresent(Bool.self, forKey: .autoCreateMissingDirectories) ?? d.autoCreateMissingDirectories
         ignoredExtensions = try c.decodeIfPresent([String].self, forKey: .ignoredExtensions) ?? d.ignoredExtensions

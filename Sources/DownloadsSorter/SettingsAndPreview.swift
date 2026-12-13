@@ -27,6 +27,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 /// 各设置分组的内容
 struct SettingsSectionView: View {
     @Environment(AppModel.self) private var model
+    @State private var showNextRunEditor = false
     let section: SettingsSection
 
     var body: some View {
@@ -43,17 +44,30 @@ struct SettingsSectionView: View {
             }
         case .automation:
             Section {
-                LabeledContent("定时整理") {
-                    Text(model.autoRunEnabled ? "已开启" : "已关闭")
-                        .foregroundStyle(model.autoRunEnabled ? .green : .secondary)
-                }
+                Toggle("定时整理", isOn: $model.autoRunEnabled)
                 Picker("定时间隔", selection: $model.config.settings.intervalMinutes) {
                     ForEach([5, 15, 30, 60, 180, 360, 720, 1440], id: \.self) { m in
                         Text(AppModel.intervalText(m)).tag(m)
                     }
                 }
-                if let next = model.nextRunDate {
-                    LabeledContent("下次整理") { Text(next, style: .time) }
+                if model.autoRunEnabled, let next = model.nextRunDate {
+                    LabeledContent("下次整理") {
+                        HStack(spacing: 8) {
+                            Text(model.formattedTime(next, includeToday: true))
+                                .monospacedDigit()
+                            Button("调整…") { showNextRunEditor = true }
+                                .popover(isPresented: $showNextRunEditor, arrowEdge: .bottom) {
+                                    NextRunEditorView(
+                                        initialDate: next,
+                                        onCancel: { showNextRunEditor = false }
+                                    ) { chosen in
+                                        model.setNextRunDate(chosen)
+                                        showNextRunEditor = false
+                                    }
+                                    .environment(model)
+                                }
+                        }
+                    }
                 }
                 Stepper("跳过 \(model.config.settings.minAgeMinutes) 分钟内修改过的文件",
                         value: $model.config.settings.minAgeMinutes, in: 0...1440)
@@ -62,7 +76,7 @@ struct SettingsSectionView: View {
             } header: {
                 Text(section.title)
             } footer: {
-                Text("定时整理的开关在主窗口侧栏底部和菜单栏图标里。不自动创建目录时，目标目录不存在的文件会被跳过，可在规则页工具栏点“创建目录”。开启文件夹图标后，新建的目标文件夹会带上规则的图标和颜色；已存在的文件夹可在规则编辑器里手动应用。")
+                Text("调整下次整理时间后，后续会按当前间隔从该时间起重复执行。不自动创建目录时，目标目录不存在的文件会被跳过，可在规则页工具栏点“创建目录”。开启文件夹图标后，新建的目标文件夹会带上规则的图标和颜色；已存在的文件夹可在规则编辑器里手动应用。")
                     .foregroundStyle(.secondary)
             }
         case .ignored:
@@ -94,6 +108,96 @@ struct SettingsPage: View {
             ForEach(SettingsSection.allCases) { SettingsSectionView(section: $0) }
         }
         .formStyle(.grouped)
+    }
+}
+
+// MARK: - 调整下次整理时间
+
+struct NextRunEditorView: View {
+    @Environment(AppModel.self) private var model
+    @State private var draftDate: Date
+    let onCancel: () -> Void
+    let onSave: (Date) -> Void
+
+    init(initialDate: Date, onCancel: @escaping () -> Void, onSave: @escaping (Date) -> Void) {
+        _draftDate = State(initialValue: ScheduleCalculator.alignToMinute(initialDate, roundingUp: false))
+        self.onCancel = onCancel
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        let now = Date()
+        let aligned = ScheduleCalculator.alignToMinute(draftDate, roundingUp: false)
+        let isValid = aligned >= ScheduleCalculator.minimumNextRun(after: now)
+        let interval = AppModel.intervalText(model.config.settings.intervalMinutes)
+        let morning = ScheduleCalculator.nextTimeOfDay(hour: 9, after: now)
+        let night = ScheduleCalculator.nextTimeOfDay(hour: 23, after: now)
+
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("调整下次整理时间")
+                    .font(.headline)
+                Text("之后将从该时间起，每 \(interval) 重复整理。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            DatePicker("触发时间", selection: $draftDate, displayedComponents: [.date, .hourAndMinute])
+                .datePickerStyle(.compact)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("快捷选择")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Button("15 分钟后") {
+                        draftDate = ScheduleCalculator.defaultNextRun(from: Date(), intervalMinutes: 15)
+                    }
+                    Button("1 小时后") {
+                        draftDate = ScheduleCalculator.defaultNextRun(from: Date(), intervalMinutes: 60)
+                    }
+                    Button(ScheduleFormatter.format(morning, relativeTo: now, includeToday: true)) {
+                        draftDate = morning
+                    }
+                    Button(ScheduleFormatter.format(night, relativeTo: now, includeToday: true)) {
+                        draftDate = night
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if !isValid {
+                Label("请选择晚于当前的时间", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text("将于 \(ScheduleFormatter.format(aligned, relativeTo: now, includeToday: true)) 执行")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            HStack {
+                Button("按间隔重置") {
+                    draftDate = ScheduleCalculator.defaultNextRun(
+                        from: Date(),
+                        intervalMinutes: model.config.settings.intervalMinutes
+                    )
+                }
+                .help("按当前定时间隔从现在起重新计算")
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("确定") { onSave(aligned) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!isValid)
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 340)
     }
 }
 

@@ -149,7 +149,18 @@ public struct ConfigStore {
     /// 文件不存在返回默认配置；文件损坏时备份后返回默认配置，避免覆盖用户数据。
     public func load() -> AppConfig {
         guard let data = try? Data(contentsOf: fileURL) else { return .makeDefault() }
-        if let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) { return cfg }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            if let s = try? container.decode(String.self) {
+                if let d = LogStore.makeDateFormatter().date(from: s) ?? ISO8601DateFormatter().date(from: s) {
+                    return d
+                }
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "bad date \(s)")
+            }
+            return Date(timeIntervalSinceReferenceDate: try container.decode(Double.self))
+        }
+        if let cfg = try? dec.decode(AppConfig.self, from: data) { return cfg }
         let backup = fileURL.deletingPathExtension().appendingPathExtension("broken-\(Int(Date().timeIntervalSince1970)).json")
         try? FileManager.default.copyItem(at: fileURL, to: backup)
         return .makeDefault()
@@ -158,6 +169,10 @@ public struct ConfigStore {
     public func save(_ config: AppConfig) throws {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(LogStore.makeDateFormatter().string(from: date))
+        }
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try enc.encode(config).write(to: fileURL, options: .atomic)
     }

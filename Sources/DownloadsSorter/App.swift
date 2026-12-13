@@ -168,6 +168,17 @@ struct ContentView: View {
         // 切换回来时才会和首次进入一样按各自的宽度布局（侧栏固定宽度，不会跳动）
         .id(model.page)
         .sheet(isPresented: $showPreview) { PreviewSheet().environment(model) }
+        .sheet(isPresented: Binding(get: { model.presentNextRunEditor }, set: { model.presentNextRunEditor = $0 })) {
+            NextRunEditorView(
+                initialDate: model.nextRunDate
+                    ?? ScheduleCalculator.defaultNextRun(from: Date(), intervalMinutes: model.config.settings.intervalMinutes),
+                onCancel: { model.presentNextRunEditor = false }
+            ) { chosen in
+                model.setNextRunDate(chosen)
+                model.presentNextRunEditor = false
+            }
+            .environment(model)
+        }
         .alert("出错了", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("好") { model.lastError = nil }
         } message: {
@@ -262,33 +273,54 @@ struct ContentView: View {
         if model.isRunning { return "正在整理…" }
         let auto: String
         if model.autoRunEnabled, let next = model.nextRunDate {
-            auto = "下次定时整理 \(next.formatted(date: .omitted, time: .shortened))"
+            auto = "下次定时整理 \(model.formattedTime(next))"
         } else {
             auto = model.autoRunEnabled ? "定时整理已开启" : "定时整理已关闭"
         }
         guard let last = model.lastRun else { return "还没有整理过 · \(auto)" }
-        return "上次整理 \(last.date.formatted(.relative(presentation: .named))) · \(auto)"
+        return "上次整理 \(model.formattedTime(last.date)) · \(auto)"
     }
 }
 
 /// 侧栏底部的全局“定时整理”开关
 struct AutoRunSwitch: View {
     @Environment(AppModel.self) private var model
+    @State private var showNextRunEditor = false
 
     var body: some View {
         @Bindable var model = model
         HStack {
-            Label {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("定时整理")
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            Button {
+                if model.autoRunEnabled { showNextRunEditor = true }
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("定时整理")
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1)
+                } icon: {
+                    Image(systemName: "timer")
+                        .foregroundStyle(model.autoRunEnabled ? Color.accentColor : .secondary)
                 }
-                .lineLimit(1)
-            } icon: {
-                Image(systemName: "timer")
-                    .foregroundStyle(model.autoRunEnabled ? Color.accentColor : .secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.autoRunEnabled)
+            .help(model.autoRunEnabled ? "\(model.autoRunDescription)（点击调整下次时间）" : model.autoRunDescription)
+            .popover(isPresented: $showNextRunEditor, arrowEdge: .trailing) {
+                if let next = model.nextRunDate {
+                    NextRunEditorView(
+                        initialDate: next,
+                        onCancel: { showNextRunEditor = false }
+                    ) { chosen in
+                        model.setNextRunDate(chosen)
+                        showNextRunEditor = false
+                    }
+                    .environment(model)
+                }
             }
             Spacer(minLength: 8)
             Toggle("定时整理", isOn: $model.autoRunEnabled)
@@ -296,7 +328,6 @@ struct AutoRunSwitch: View {
                 .controlSize(.small)
                 .labelsHidden()
         }
-        .help(model.autoRunDescription)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
@@ -305,7 +336,7 @@ struct AutoRunSwitch: View {
         guard model.autoRunEnabled else { return "已关闭" }
         let every = "每 \(AppModel.intervalText(model.config.settings.intervalMinutes))"
         guard let next = model.nextRunDate else { return every }
-        return "\(every) · \(next.formatted(date: .omitted, time: .shortened))"
+        return "\(every) · \(model.formattedTime(next))"
     }
 }
 
@@ -317,16 +348,29 @@ struct MenuBarContent: View {
 
     var body: some View {
         if let last = model.lastRun {
-            Text("上次：\(last.date.formatted(date: .omitted, time: .shortened))  \(last.summary)")
+            Text("上次：\(model.formattedTime(last.date))  \(last.summary)")
         }
         if let next = model.nextRunDate {
-            Text("下次：\(next.formatted(date: .omitted, time: .shortened))")
+            Text("下次：\(model.formattedTime(next))")
         }
         let missing = model.missingDestinations.count
         if missing > 0 { Text("\(missing) 个目标目录不存在") }
         Divider()
         @Bindable var model = model
         Toggle("定时整理（每 \(AppModel.intervalText(model.config.settings.intervalMinutes))）", isOn: $model.autoRunEnabled)
+        if model.autoRunEnabled {
+            Menu("调整下次整理时间") {
+                Button("延后 15 分钟") { model.snoozeNextRun(byMinutes: 15) }
+                Button("延后 1 小时") { model.snoozeNextRun(byMinutes: 60) }
+                Button("按当前间隔重新计时") { model.resetNextRunDateToInterval() }
+                Divider()
+                Button("自定义时间…") {
+                    model.presentNextRunEditor = true
+                    AppDelegate.showInDock()
+                    openWindow(id: "main")
+                }
+            }
+        }
         Button(model.isRunning ? "正在整理…" : "立即整理") { Task { await model.runNow() } }
             .disabled(model.isRunning)
         if missing > 0 {
